@@ -306,7 +306,11 @@ class HistoryStore:
             sports=tuple(sports)
             if not sports: return []
             conditions.append(f"s.sport IN ({','.join([self.p]*len(sports))})"); values.extend(sports)
-        sql=self._game_identity_query("s.game_key,s.sport,s.matchup,s.event_start_utc", "LEFT JOIN results r ON r.game_key=s.game_key", " AND ".join(conditions))
+        sql = self._game_identity_query(f"""
+            SELECT DISTINCT s.game_key, s.sport, s.matchup, s.event_start_utc
+            FROM snapshots s LEFT JOIN results r ON r.game_key = s.game_key
+            WHERE {" AND ".join(conditions)}
+        """)
         return self.rows(self.execute(sql,values))
     def recently_settled_games(self, now=None, correction_hours=48, sports: Optional[Iterable[str]]=None) -> list[dict[str,Any]]:
         reference=now or datetime.now(timezone.utc); cutoff=normalize_utc(reference-timedelta(hours=correction_hours)); values=[cutoff]
@@ -315,27 +319,29 @@ class HistoryStore:
             sports=tuple(sports)
             if not sports: return []
             conditions.append(f"r.sport IN ({','.join([self.p]*len(sports))})"); values.extend(sports)
-        # The identity CTE is one row per game, so PostgreSQL never has to group r.*.
-        sql=self._game_identity_query("r.*", "JOIN results r ON r.game_key=i.game_key", " AND ".join(conditions), identity_first=True)
+        sql = self._game_identity_query(f"""
+            SELECT r.* FROM results r WHERE {" AND ".join(conditions)}
+        """)
         return self.rows(self.execute(sql,values))
 
     def _timestamp_sql(self, expression: str) -> str:
         """Portable UTC TEXT comparison, including existing Z/+00:00 records."""
         return f"({expression})::timestamptz" if self.is_postgres else f"datetime({expression})"
 
-    def _game_identity_query(self, columns: str, join: str, where: str, identity_first: bool = False) -> str:
-        """Return a portable query with ambiguity-safe stored away/home identities."""
-        identity = """WITH team_identity AS (
+    def _game_identity_query(self, candidates_sql: str) -> str:
+        """Restrict aggregation by eligible key, retaining all historical identity conflicts."""
+        return f"""WITH candidates AS ({candidates_sql}), team_identity AS (
             SELECT game_key,
               CASE WHEN COUNT(DISTINCT CASE WHEN selection_side='away' AND market<>'Total' AND selection IS NOT NULL THEN selection END)=1
                    THEN MIN(CASE WHEN selection_side='away' AND market<>'Total' AND selection IS NOT NULL THEN selection END) END AS away_team,
               CASE WHEN COUNT(DISTINCT CASE WHEN selection_side='home' AND market<>'Total' AND selection IS NOT NULL THEN selection END)=1
                    THEN MIN(CASE WHEN selection_side='home' AND market<>'Total' AND selection IS NOT NULL THEN selection END) END AS home_team
-            FROM snapshots GROUP BY game_key
-        ) """
-        if identity_first:
-            return f"{identity} SELECT {columns},i.away_team,i.home_team FROM team_identity i {join} WHERE {where}"
-        return f"{identity} SELECT {columns},i.away_team,i.home_team FROM snapshots s JOIN team_identity i ON i.game_key=s.game_key {join} WHERE {where} GROUP BY {columns},i.away_team,i.home_team"
+            FROM snapshots
+            WHERE game_key IN (SELECT game_key FROM candidates)
+            GROUP BY game_key
+        )
+        SELECT c.*, i.away_team, i.home_team
+        FROM candidates c JOIN team_identity i ON i.game_key = c.game_key"""
     def signal_snapshots(self, signal:str) -> list[dict[str,Any]]: return [x for x in self.snapshots() if x["signal_key"]==signal and is_valid_pregame(x)]
     def first_current_close(self, signal:str, at:Optional[datetime]=None) -> dict[str,Optional[dict[str,Any]]]:
         rows=self.signal_snapshots(signal); current=[x for x in rows if is_valid_pregame(x,at)]; quotes=[x for x in rows if executable_pregame(x)]

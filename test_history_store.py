@@ -142,6 +142,45 @@ def test_recent_results_window_and_identity_are_safe():
     store.insert_snapshot(item(observed_at_utc="2026-08-31T01:00:00Z",event_start_utc=row["event_start_utc"],selection="ALT",selection_side="away"))
     assert store.recently_settled_games(datetime(2026,9,2,tzinfo=timezone.utc))[0]["away_team"] is None
 
+@pytest.mark.parametrize("recent", [False, True], ids=["unresolved", "corrections"])
+def test_identity_aggregation_only_reads_candidate_teams_but_keeps_old_conflicts(recent):
+    from datetime import datetime, timezone
+    store = HistoryStore("sqlite:///:memory:")
+    now = datetime(2026, 9, 15, tzinfo=timezone.utc)
+    candidate = stored_game(store, "2026-09-10T20:00:00Z")
+    excluded = stored_game(store, "2026-09-02T20:00:00Z", "BUF", "NYJ")
+    store.insert_snapshot(item(event_start_utc=candidate["event_start_utc"],
+                               observed_at_utc="2026-08-01T00:00:00Z", selection="ALT"))
+    if recent:
+        # Old kickoff, but settled exactly at the inclusive 48-hour boundary.
+        store.record_game_result("NFL", "DEN vs KC", candidate["event_start_utc"], 21, 17,
+                                 settled_at_utc="2026-09-13T00:00:00Z",
+                                 result_source="espn", external_event_id="abc", source_status="final")
+        store.record_game_result("NFL", "DEN vs KC", excluded["event_start_utc"], 10, 7,
+                                 settled_at_utc="2026-09-12T23:59:59Z")
+        expected = next(row for row in store.results() if row["external_event_id"] == "abc")
+
+    # Instrument selection reads: filtering only after aggregation would touch BUF and NYJ.
+    seen = set()
+    def observe(team):
+        seen.add(team)
+        return team
+
+    store.connection.create_function("observe", 1, observe)
+    store.execute("ALTER TABLE snapshots RENAME TO raw_snapshots")
+    store.execute("""CREATE VIEW snapshots AS
+        SELECT game_key, sport, matchup, event_start_utc, observed_at_utc, market,
+               selection_side, observe(selection) AS selection FROM raw_snapshots""")
+    if recent:
+        games = store.recently_settled_games(now, sports=("NFL",))
+        assert games == [dict(expected, away_team=None, home_team="KC")]
+    else:
+        games = store.unresolved_games(now, sports=("NFL",), lookback_days=7)
+        assert len(games) == 1
+        assert games[0]["away_team"] is None and games[0]["home_team"] == "KC"
+    assert seen == {"DEN", "KC", "ALT"}
+
+
 def test_result_upsert_preserves_original_settlement_and_updates_result(monkeypatch):
     import history_store
     from datetime import datetime, timezone
