@@ -109,6 +109,7 @@ def test_invalid_provider_kickoff_is_rejected():
     assert rc.match_stored_game(game(),[provider])["status"]=="unmatched"
 
 class FakeStore:
+    def result_event_owners(self, sport, event_ids): return {}
     def __init__(self, unresolved=(), recent=()): self.unresolved=list(unresolved); self.recent=list(recent); self.writes=[]
     def unresolved_games(self, now=None, sports=None, lookback_days=None): return self.unresolved
     def recently_settled_games(self, now=None, correction_hours=48, sports=None): assert correction_hours==48; return self.recent
@@ -196,7 +197,7 @@ def test_script_entrypoint_runs_and_missing_database_url_fails():
 
 def test_routine_collects_all_supported_sports_but_ignores_unsupported_sports():
     supported=list(rc.SUPPORTED_SPORTS)
-    store=FakeStore([game(sport=sport) for sport in supported]+[game(sport="WNBA")]); requests=[]
+    store=FakeStore([game(sport=sport, game_key=sport) for sport in supported]+[game(sport="WNBA")]); requests=[]
     def fetch(sport,date):
         requests.append(sport)
         return [rc.parse_event(event(event_id=sport),sport)]

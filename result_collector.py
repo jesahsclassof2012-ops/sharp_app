@@ -33,6 +33,8 @@ ALIASES = {
         "ac":"acu", "camp":"cam", "chs":"chst", "csb":"csub", "ind":"iu",
         "lil":"luc", "mcns":"mcn", "mizz":"miz", "mtu":"mtsu", "murr":"mur",
         "neom":"oma", "peay":"apsu", "sbon":"sbu", "scus":"upst", "txam":"tam",
+        "det":"detm", "tarl":"tar", "jac":"jax", "hp":"hpu",
+        "okla":"ou", "lsuno":"nola", "massl":"uml",
     },
     "MLB": {"cws":"chw"},
     "NHL": {"uta":"utah"},
@@ -105,7 +107,9 @@ def parse_event(payload: dict[str,Any], sport: str) -> dict[str,Any]:
         if score is not None: scores[side]=score
     if set(teams)!={"away","home"}: raise ValueError("event must have exactly one away and one home competitor")
     if category=="final" and set(scores)!={"away","home"}: raise ValueError("final event is missing scores")
-    return {"sport":sport,"external_event_id":str(payload["id"]),"event_start_utc":start,"status":category,"source_status":category,"away":teams["away"],"home":teams["home"],"away_score":scores.get("away"),"home_score":scores.get("home")}
+    return {"sport":sport,"external_event_id":str(payload["id"]),"event_start_utc":start,
+            "neutral_site":competition.get("neutralSite") is True,
+            "status":category,"source_status":category,"away":teams["away"],"home":teams["home"],"away_score":scores.get("away"),"home_score":scores.get("home")}
 
 def scoreboard_url(sport: str, date: Any, group: str | None = None) -> str:
     """Build the explicit ESPN scoreboard URL for one supported sport/date."""
@@ -138,6 +142,7 @@ def _kickoff(value: Any) -> datetime: return datetime.fromisoformat(normalize_ut
 
 def _event_signature(event: dict[str,Any]) -> tuple[Any,...]:
     return (event["event_start_utc"],event["status"],event.get("away_score"),event.get("home_score"),
+            event["sport"] == "NCAAB" and event.get("neutral_site") is True,
             tuple(sorted(provider_team_keys(event["sport"],event["away"]))),tuple(sorted(provider_team_keys(event["sport"],event["home"]))))
 
 def deduplicate_provider_events(events: Iterable[dict[str,Any]]) -> list[dict[str,Any]]:
@@ -152,18 +157,35 @@ def deduplicate_provider_events(events: Iterable[dict[str,Any]]) -> list[dict[st
 
 def match_stored_game(game: dict[str,Any], provider_events: Iterable[dict[str,Any]]) -> dict[str,Any]:
     if not game.get("away_team") or not game.get("home_team"): return {"status":"incomplete_identity","event":None}
-    try: start=_kickoff(game["event_start_utc"])
-    except (TypeError,ValueError): return {"status":"unmatched","event":None}
+    try:
+        start = _kickoff(game["event_start_utc"])
+        sport = game["sport"]
+        away = normalize_team(sport, game["away_team"])
+        home = normalize_team(sport, game["home_team"])
+    except (KeyError,TypeError,ValueError): return {"status":"unmatched","event":None}
     existing=str(game["external_event_id"]) if game.get("external_event_id") not in (None,"") else None; candidates=[]
     for event in provider_events:
         try:
             if event.get("sport")!=game.get("sport") or (existing and str(event.get("external_event_id"))!=existing): continue
-            if normalize_team(game["sport"],game["away_team"]) not in provider_team_keys(game["sport"],event["away"]): continue
-            if normalize_team(game["sport"],game["home_team"]) not in provider_team_keys(game["sport"],event["home"]): continue
-            if abs((_kickoff(event["event_start_utc"])-start).total_seconds())<=TOLERANCE_SECONDS: candidates.append(event)
+            away_keys = provider_team_keys(sport, event["away"])
+            neutral = sport == "NCAAB" and event.get("neutral_site") is True
+            if away not in away_keys and not (neutral and home in away_keys): continue
+            home_keys = provider_team_keys(sport, event["home"])
+            if abs((_kickoff(event["event_start_utc"])-start).total_seconds()) > TOLERANCE_SECONDS: continue
+            if away in away_keys and home in home_keys:
+                candidates.append(event)
+            if neutral and away in home_keys and home in away_keys:
+                # Keep the provider event immutable. Both orientations count toward
+                # ambiguity, and both new results and corrections use stored sides.
+                candidates.append(dict(event, away=event["home"], home=event["away"],
+                                       away_score=event["home_score"], home_score=event["away_score"]))
         except (KeyError,TypeError,ValueError): continue
     if len(candidates)==1: return {"status":"matched","event":candidates[0]}
     if not candidates: return {"status":"unmatched","event":None}
+    if sport == "NCAAB":
+        # Ambiguity prevents grading but does not release claims on other keys' finals.
+        return {"status":"ambiguous", "event":None,
+                "possible_finals":{e["external_event_id"] for e in candidates if e["status"] == "final"}}
     # Only MLB needs a doubleheader exception to the established fail-closed
     # cardinality rule. NFL/NCAAF and the other leagues retain their original
     # behavior: more than one exact candidate is ambiguous.
@@ -180,15 +202,31 @@ SUMMARY_COUNTERS = (
     "unresolved_checked", "recent_rechecked", "provider_events_fetched",
     "matched_finals", "new_results_recorded", "corrected_results_updated",
     "not_final_skipped", "unmatched_skipped", "ambiguous_skipped",
-    "incomplete_identity_skipped",
+    "incomplete_identity_skipped", "collision_skipped",
 )
 
 def _empty_sport_summary() -> dict[str, dict[str, int]]:
     """Return stable zero-filled instrumentation for every supported sport."""
     return {sport: {counter: 0 for counter in SUMMARY_COUNTERS} for sport in SUPPORTED_SPORTS}
 
+def _check_window_edge(store, claims, finals, cutoff):
+    """An earlier duplicate aging out of the routine window cannot select a winner."""
+    near_edge = [event for game, recent, event in finals
+                 if game["sport"] == "NCAAB" and not recent
+                 and _kickoff(event["event_start_utc"]) < cutoff + timedelta(seconds=TOLERANCE_SECONDS)]
+    if not near_edge:
+        return
+    # Two starts matching one final can be at most 24h apart. This bounded
+    # lookup is veto-only: older rows never enter the write or fetch lists.
+    for game in store.unresolved_games(cutoff, sports=("NCAAB",), lookback_days=1):
+        for event in near_edge:
+            if match_stored_game(game, [event])["status"] in {"matched", "ambiguous"}:
+                claims[event["external_event_id"]].add(game["game_key"])
+
+
 def collect_results(store: HistoryStore, fetcher=fetch_events_for_date, now: datetime | None = None, unresolved_lookback_days: int | None = ROUTINE_LOOKBACK_DAYS) -> dict[str,Any]:
     """Perform one fail-closed settlement run; provider errors intentionally escape."""
+    now = now or datetime.now(timezone.utc)
     unresolved=store.unresolved_games(now,sports=SUPPORTED_SPORTS,lookback_days=unresolved_lookback_days)
     recent=store.recently_settled_games(now,correction_hours=48,sports=SUPPORTED_SPORTS)
     # Defensive guard for non-HistoryStore implementations used by callers/tests.
@@ -199,14 +237,20 @@ def collect_results(store: HistoryStore, fetcher=fetch_events_for_date, now: dat
         sport_games=[game for game in planned if game.get("sport")==sport]
         for date in provider_dates_for_games(sport_games): raw_events.extend(fetcher(sport,date))
     events=deduplicate_provider_events(raw_events)
-    summary={"unresolved_checked":len(unresolved),"recent_rechecked":len(recent),"provider_events_fetched":len(events),"matched_finals":0,"new_results_recorded":0,"corrected_results_updated":0,"not_final_skipped":0,"unmatched_skipped":0,"ambiguous_skipped":0,"incomplete_identity_skipped":0,"by_sport":_empty_sport_summary()}
+    summary = dict.fromkeys(SUMMARY_COUNTERS, 0)
+    summary.update(unresolved_checked=len(unresolved), recent_rechecked=len(recent),
+                   provider_events_fetched=len(events), by_sport=_empty_sport_summary(), collisions={})
     by_sport=summary["by_sport"]
     for game in unresolved: by_sport[game["sport"]]["unresolved_checked"]+=1
     for game in recent: by_sport[game["sport"]]["recent_rechecked"]+=1
     for event in events: by_sport[event["sport"]]["provider_events_fetched"]+=1
+    finals = []
+    claims: dict[str, set[str]] = {}
     for game, is_recent in [(game,False) for game in unresolved]+[(game,True) for game in recent]:
         match=match_stored_game(game,events); state=match["status"]
         if state!="matched":
+            for event_id in match.get("possible_finals", ()):
+                claims.setdefault(event_id, set()).add(game["game_key"])
             summary[f"{state}_skipped"]+=1
             by_sport[game["sport"]][f"{state}_skipped"]+=1
             continue
@@ -214,6 +258,27 @@ def collect_results(store: HistoryStore, fetcher=fetch_events_for_date, now: dat
         if event["status"]!="final":
             summary["not_final_skipped"]+=1
             by_sport[game["sport"]]["not_final_skipped"]+=1
+            continue
+        finals.append((game, is_recent, event))
+        if game["sport"] == "NCAAB":
+            claims.setdefault(event["external_event_id"], set()).add(game["game_key"])
+
+    # Resolve all claims before the first write. Neither kickoff proximity nor
+    # iteration order establishes ownership of a shared ESPN final.
+    if claims and unresolved_lookback_days is not None:
+        _check_window_edge(store, claims, finals, now - timedelta(days=unresolved_lookback_days))
+    owners = store.result_event_owners("NCAAB", claims) if claims else {}
+    for event_id, keys in claims.items():
+        existing = owners.get(event_id, set())
+        if len(keys | existing) > 1:
+            summary["collisions"][event_id] = {"candidates": sorted(keys), "owners": sorted(existing)}
+
+    for game, is_recent, event in finals:
+        event_id = event["external_event_id"]
+        if (game["sport"] == "NCAAB" and event_id in summary["collisions"]
+                and owners.get(event_id) != {game["game_key"]}):
+            summary["collision_skipped"] += 1
+            by_sport["NCAAB"]["collision_skipped"] += 1
             continue
         summary["matched_finals"]+=1
         by_sport[game["sport"]]["matched_finals"]+=1
@@ -234,6 +299,11 @@ def format_summary(summary: dict[str,Any]) -> str:
     for sport in SUPPORTED_SPORTS:
         counts=by_sport.get(sport,{counter:0 for counter in SUMMARY_COUNTERS})
         per_sport.append(f"{sport}: unresolved={counts['unresolved_checked']} recent={counts['recent_rechecked']} events={counts['provider_events_fetched']} finals={counts['matched_finals']} new={counts['new_results_recorded']} corrected={counts['corrected_results_updated']} not_final={counts['not_final_skipped']} unmatched={counts['unmatched_skipped']} ambiguous={counts['ambiguous_skipped']} incomplete_identity={counts['incomplete_identity_skipped']}")
+    for event_id, keys in sorted(summary.get("collisions", {}).items()):
+        per_sport.append(f"NCAAB collision for review: ESPN {event_id} "
+                         f"candidate_keys={keys['candidates']} existing_keys={keys['owners']}")
+    if summary.get("collision_skipped"):
+        per_sport.append(f"Skipped {summary['collision_skipped']} NCAAB event ownership collisions.")
     return "\n".join((*aggregate,*per_sport))
 
 def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:

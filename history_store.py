@@ -138,6 +138,11 @@ class HistoryStore:
             path = self.database_url.removeprefix("sqlite:///") if self.database_url and self.database_url.startswith("sqlite:///") else "sharp_signal_history.db"
             if path != ":memory:": Path(path).parent.mkdir(parents=True, exist_ok=True)
             self.connection = sqlite3.connect(path); self.connection.row_factory = sqlite3.Row
+            # SQLite equivalent of PostgreSQL's single-match regexp_replace.
+            self.connection.create_function(
+                "regexp_replace", 3,
+                lambda value, pattern, replacement: re.sub(pattern, replacement, value, count=1),
+            )
         self.initialize()
 
     @property
@@ -324,20 +329,40 @@ class HistoryStore:
         """)
         return self.rows(self.execute(sql,values))
 
+    def result_event_owners(self, sport: str, event_ids: Iterable[str]) -> dict[str, set[str]]:
+        """Check every existing binding, including results outside the correction window."""
+        owners: dict[str, set[str]] = {}
+        for row in self._rows_for_exact_keys(
+            "results", "external_event_id", event_ids, "game_key,external_event_id",
+            f"sport={self.p}", (sport,),
+        ):
+            owners.setdefault(row["external_event_id"], set()).add(row["game_key"])
+        return owners
+
     def _timestamp_sql(self, expression: str) -> str:
         """Portable UTC TEXT comparison, including existing Z/+00:00 records."""
         return f"({expression})::timestamptz" if self.is_postgres else f"datetime({expression})"
 
     def _game_identity_query(self, candidates_sql: str) -> str:
         """Restrict aggregation by eligible key, retaining all historical identity conflicts."""
-        return f"""WITH candidates AS ({candidates_sql}), team_identity AS (
-            SELECT game_key,
-              CASE WHEN COUNT(DISTINCT CASE WHEN selection_side='away' AND market<>'Total' AND selection IS NOT NULL THEN selection END)=1
-                   THEN MIN(CASE WHEN selection_side='away' AND market<>'Total' AND selection IS NOT NULL THEN selection END) END AS away_team,
-              CASE WHEN COUNT(DISTINCT CASE WHEN selection_side='home' AND market<>'Total' AND selection IS NOT NULL THEN selection END)=1
-                   THEN MIN(CASE WHEN selection_side='home' AND market<>'Total' AND selection IS NOT NULL THEN selection END) END AS home_team
+        # Strip only a trailing signed line, never a school qualifier like (OH).
+        # Use {0,1} instead of '?' (the portable SQL parameter marker).
+        line_suffix = r" +[(][+-][0-9]+([.][0-9]+){0,1}[)] *$"
+        return f"""WITH candidates AS ({candidates_sql}), labels AS (
+            SELECT game_key, selection_side,
+                   CASE WHEN market='Total' THEN NULL
+                        WHEN sport='NCAAB' AND selection IS NOT NULL
+                        THEN regexp_replace(selection, '{line_suffix}', '')
+                        ELSE selection END AS team
             FROM snapshots
             WHERE game_key IN (SELECT game_key FROM candidates)
+        ), team_identity AS (
+            SELECT game_key,
+              CASE WHEN COUNT(DISTINCT CASE WHEN selection_side='away' THEN team END)=1
+                   THEN MIN(CASE WHEN selection_side='away' THEN team END) END AS away_team,
+              CASE WHEN COUNT(DISTINCT CASE WHEN selection_side='home' THEN team END)=1
+                   THEN MIN(CASE WHEN selection_side='home' THEN team END) END AS home_team
+            FROM labels
             GROUP BY game_key
         )
         SELECT c.*, i.away_team, i.home_team
