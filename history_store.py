@@ -345,9 +345,9 @@ class HistoryStore:
 
     def _game_identity_query(self, candidates_sql: str) -> str:
         """Restrict aggregation by eligible key, retaining all historical identity conflicts."""
-        # Strip only a trailing signed line, never a school qualifier like (OH).
+        # The signed spread may be on a separate line. Keep school qualifiers like (OH).
         # Use {0,1} instead of '?' (the portable SQL parameter marker).
-        line_suffix = r" +[(][+-][0-9]+([.][0-9]+){0,1}[)] *$"
+        line_suffix = r"\s+[(][+-][0-9]+([.][0-9]+){0,1}[)]\s*$"
         return f"""WITH candidates AS ({candidates_sql}), labels AS (
             SELECT game_key, selection_side,
                    CASE WHEN market='Total' THEN NULL

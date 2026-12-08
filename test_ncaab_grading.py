@@ -1,5 +1,8 @@
 """Offline NCAAB scoreboard regressions against the real settlement store."""
 from datetime import datetime, timezone
+import json
+import shutil
+import subprocess
 
 import pytest
 
@@ -108,6 +111,55 @@ def test_labels_are_cleaned_only_for_identity_and_keep_old_conflicts(store):
                                observed_at_utc="2026-10-01T00:00:00Z"))
     assert collect(store, provider)["incomplete_identity_skipped"] == 1
     assert store.recently_settled_games(NOW)[0]["away_team"] is None
+
+
+def _pglite_identities(sql, snapshots):
+    """Optional local integration test. Make @electric-sql/pglite available on NODE_PATH."""
+    node = shutil.which("node")
+    if not node or subprocess.run(
+        [node, "-e", "require.resolve('@electric-sql/pglite')"], capture_output=True
+    ).returncode:
+        pytest.skip("embedded PostgreSQL requires Node and @electric-sql/pglite")
+    script = """
+        const { PGlite } = require('@electric-sql/pglite');
+        const { sql, snapshots } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+        (async () => {
+            const db = new PGlite();
+            await db.query('CREATE TEMP TABLE snapshots AS SELECT * FROM jsonb_to_recordset($1::jsonb) ' +
+                'AS s(game_key text, sport text, market text, selection_side text, selection text, best_line text)',
+                [JSON.stringify(snapshots)]);
+            const read = async () => (await db.query('SELECT * FROM snapshots ORDER BY game_key, selection')).rows;
+            const before = await read();
+            const { rows } = await db.query(sql);
+            require('node:assert/strict').deepEqual(await read(), before);
+            await db.close();
+            console.log(JSON.stringify(rows));
+        })().catch(error => { console.error(error); process.exitCode = 1; });
+    """
+    run = subprocess.run([node, "-e", script], input=json.dumps(dict(sql=sql, snapshots=snapshots)),
+                         text=True, stdout=subprocess.PIPE, check=True, timeout=60)
+    return json.loads(run.stdout)
+
+
+@pytest.mark.parametrize("engine", ["sqlite", "pglite"])
+def test_multiline_spreads_preserve_identity_qualifiers_and_raw_labels(store, engine):
+    clean = add_game(store, "LSUNO", "MASSL", PITT_START, [
+        ("away", "LSUNO \n (-3.5)"), ("home", "MASSL \n (-1.5)"), ("home", "MASSL \n (-2.5)"),
+    ])
+    qualified = add_game(store, "Miami (OH)", "PITT", PITT_START,
+                         [("away", "Miami (OH) \n (+4.5)")])
+    conflict = add_game(store, "Miami (OH)", "MASSL", PITT_START,
+                        [("away", "Miami (FL) \n (-3.5)"), ("home", "OTHER \n (-2.5)")])
+    before = store.snapshots()
+    assert {r["selection"] for r in before if r["game_key"] == clean} == {
+        "LSUNO", "LSUNO \n (-3.5)", "MASSL", "MASSL \n (-1.5)", "MASSL \n (-2.5)",
+    }
+    sql = store._game_identity_query("SELECT DISTINCT game_key FROM snapshots")
+    rows = store.rows(store.execute(sql)) if engine == "sqlite" else _pglite_identities(sql, before)
+    assert {r["game_key"]: (r["away_team"], r["home_team"]) for r in rows} == {
+        clean: ("LSUNO", "MASSL"), qualified: ("Miami (OH)", "PITT"), conflict: (None, None),
+    }
+    assert store.snapshots() == before
 
 
 def duq_final():
